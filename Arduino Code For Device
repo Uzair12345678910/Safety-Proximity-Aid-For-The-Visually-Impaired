@@ -1,0 +1,269 @@
+/*
+  Safety Proximity Aid — Ultrasonic + Graded Audio Feedback
+  Features:
+    - Median-of-3 distance filtering per measurement cycle
+    - Temperature-calibrated speed of sound
+    - Hysteresis on distance thresholds to prevent chatter
+    - Loss-of-echo/timeout and outlier rejection
+    - Discrete tone bands (graded audio) with non-blocking timing
+    - Serial telemetry for verification
+
+  Hardware:
+    - HC-SR04 (or compatible) ultrasonic sensor
+      TRIG -> TRIG_PIN, ECHO -> ECHO_PIN
+    - Passive piezo buzzer (preferred) on BUZZER_PIN (tone())
+      If using an active buzzer, set USE_TONE to false and the code will switch
+      to digital on/off beeping.
+*/
+
+#include <Arduino.h>
+
+// -------------------- Pins --------------------
+const uint8_t TRIG_PIN   = 6;
+const uint8_t ECHO_PIN   = 7;
+const uint8_t BUZZER_PIN = 3;
+
+// -------------------- Measurement & Physics --------------------
+const float   AMBIENT_TEMP_C = 20.0f;          // adjust if known
+const float   SOS_CM_PER_US  = (100.0f * (331.3f + 0.606f * AMBIENT_TEMP_C)) / 1.0e6f; // cm/us
+const uint32_t ECHO_TIMEOUT_US = 20000UL;      // ~20 ms (> 2 m round-trip)
+
+// Valid operating span for accuracy claim
+const float MIN_VALID_CM = 10.0f;
+const float MAX_VALID_CM = 200.0f;
+
+// Median-of-3 sampling cadence
+const uint8_t SAMPLES_PER_MEAS = 3;
+const uint16_t INTER_SAMPLE_DELAY_US = 2000;   // 2 ms between the triple pings
+
+// -------------------- Distance Bands & Hysteresis --------------------
+// Primary thresholds (cm)
+const float NEAR_CM = 15.0f;
+const float MID_CM  = 50.0f;
+const float FAR_CM  = 100.0f;
+
+// Hysteresis width (cm) applied around each boundary
+const float HYST_CM = 3.0f;
+
+// -------------------- Buzzer Behavior --------------------
+// If using a passive piezo, tone() gives clean graded frequencies.
+const bool USE_TONE = true;
+
+// Tone frequencies (Hz) for each band
+const uint16_t FREQ_NEAR = 1800;
+const uint16_t FREQ_MID  = 1200;
+const uint16_t FREQ_FAR  = 800;
+
+// Non-blocking beep profiles (ms)
+struct BeepProfile {
+  uint16_t on_ms;
+  uint16_t off_ms;
+};
+
+// Continuous for NEAR, pulsed for MID/FAR
+const BeepProfile PROFILE_NEAR = { 0, 0 };     // continuous tone
+const BeepProfile PROFILE_MID  = { 80, 140 };
+const BeepProfile PROFILE_FAR  = { 100, 200 };
+
+// -------------------- State --------------------
+enum Zone : uint8_t { Z_NONE=0, Z_FAR, Z_MID, Z_NEAR };
+
+float lastDistanceCm = NAN;
+Zone  currentZone    = Z_NONE;
+
+bool  beepOn         = false;
+uint32_t beepT0      = 0;
+
+// Loss-of-echo tracking
+uint8_t consecutiveInvalid = 0;
+const uint8_t MAX_INVALID_BEFORE_SILENCE = 5;
+
+// -------------------- Utils --------------------
+static inline void trigPulse10us() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+}
+
+float pingOnceCm() {
+  trigPulse10us();
+  unsigned long dur = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
+  if (dur == 0UL) {
+    return NAN; // timeout / no echo
+  }
+  // One-way distance = (duration * c) / 2
+  return (dur * SOS_CM_PER_US) * 0.5f;
+}
+
+float median3(float a, float b, float c) {
+  if (isnan(a)) a = 1e9;
+  if (isnan(b)) b = 1e9;
+  if (isnan(c)) c = 1e9;
+  // sort 3 values
+  float x=a, y=b, z=c;
+  if (x>y) { float t=x; x=y; y=t; }
+  if (y>z) { float t=y; y=z; z=t; }
+  if (x>y) { float t=x; x=y; y=t; }
+  return y; // median
+}
+
+bool validDistance(float d) {
+  return !isnan(d) && d >= MIN_VALID_CM && d <= MAX_VALID_CM;
+}
+
+// Acquire a filtered distance using median-of-3
+bool measureDistanceFiltered(float &outCm) {
+  float d1 = pingOnceCm();
+  delayMicroseconds(INTER_SAMPLE_DELAY_US);
+  float d2 = pingOnceCm();
+  delayMicroseconds(INTER_SAMPLE_DELAY_US);
+  float d3 = pingOnceCm();
+
+  float med = median3(d1, d2, d3);
+  if (!validDistance(med)) {
+    return false;
+  }
+
+  // Optional outlier guard: if spread in the triple is too large, reject
+  float minv = min(d1, min(d2, d3));
+  float maxv = max(d1, max(d2, d3));
+  if (validDistance(minv) && validDistance(maxv)) {
+    if ((maxv - minv) > 10.0f) { // >10 cm spread indicates bad echo; discard
+      return false;
+    }
+  }
+
+  outCm = med;
+  return true;
+}
+
+// Hysteresis zone update
+Zone updateZoneWithHysteresis(float d, Zone z) {
+  switch (z) {
+    case Z_NEAR:
+      if (d > NEAR_CM + HYST_CM) return (d <= MID_CM - HYST_CM) ? Z_MID : (d <= FAR_CM - HYST_CM ? Z_FAR : Z_NONE);
+      return Z_NEAR;
+    case Z_MID:
+      if (d <= NEAR_CM - HYST_CM) return Z_NEAR;
+      if (d > MID_CM + HYST_CM)   return (d <= FAR_CM - HYST_CM) ? Z_FAR : Z_NONE;
+      return Z_MID;
+    case Z_FAR:
+      if (d <= MID_CM - HYST_CM) return Z_MID;
+      if (d > FAR_CM + HYST_CM)  return Z_NONE;
+      return Z_FAR;
+    case Z_NONE:
+    default:
+      if (d <= NEAR_CM - HYST_CM) return Z_NEAR;
+      if (d <= MID_CM  - HYST_CM) return Z_MID;
+      if (d <= FAR_CM  - HYST_CM) return Z_FAR;
+      return Z_NONE;
+  }
+}
+
+// Buzzer control
+void buzzerOff() {
+  if (USE_TONE) noTone(BUZZER_PIN);
+  else digitalWrite(BUZZER_PIN, LOW);
+  beepOn = false;
+}
+
+void buzzerOnFreq(uint16_t hz) {
+  if (USE_TONE) tone(BUZZER_PIN, hz);
+  else digitalWrite(BUZZER_PIN, HIGH);
+  beepOn = true;
+}
+
+void applyBeepProfile(Zone z) {
+  uint32_t now = millis();
+
+  if (z == Z_NEAR) {
+    // Continuous tone
+    if (!beepOn) {
+      buzzerOnFreq(FREQ_NEAR);
+    } else if (USE_TONE) {
+      // Ensure frequency is correct even if zone changed into NEAR
+      tone(BUZZER_PIN, FREQ_NEAR);
+    }
+    return;
+  }
+
+  if (z == Z_MID || z == Z_FAR) {
+    const BeepProfile &P = (z == Z_MID) ? PROFILE_MID : PROFILE_FAR;
+    const uint16_t freq  = (z == Z_MID) ? FREQ_MID   : FREQ_FAR;
+
+    if (!beepOn) {
+      buzzerOnFreq(freq);
+      beepT0 = now;
+    } else {
+      // If we're on and exceeded on_ms, turn off
+      if (now - beepT0 >= P.on_ms) {
+        buzzerOff();
+        beepT0 = now;
+      }
+    }
+    // If we're off and exceeded off_ms, turn on again
+    if (!beepOn && (now - beepT0 >= P.off_ms)) {
+      buzzerOnFreq(freq);
+      beepT0 = now;
+    }
+    return;
+  }
+
+  // Z_NONE -> silence
+  buzzerOff();
+}
+
+// -------------------- Arduino Setup/Loop --------------------
+void setup() {
+  Serial.begin(115200);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(TRIG_PIN, LOW);
+
+  // Initial silence
+  buzzerOff();
+
+  Serial.println("Safety Proximity Aid: median-of-3, hysteresis, graded tones");
+  Serial.print("Speed of sound (cm/us): "); Serial.println(SOS_CM_PER_US, 6);
+}
+
+void loop() {
+  float dcm;
+  bool ok = measureDistanceFiltered(dcm);
+
+  if (!ok) {
+    consecutiveInvalid++;
+    if (consecutiveInvalid >= MAX_INVALID_BEFORE_SILENCE) {
+      // Loss of echo or unstable readings -> safe state: silence
+      buzzerOff();
+      currentZone = Z_NONE;
+    }
+    Serial.println("No valid echo");
+  } else {
+    consecutiveInvalid = 0;
+    lastDistanceCm = dcm;
+
+    Zone newZone = updateZoneWithHysteresis(dcm, currentZone);
+    currentZone = newZone;
+
+    // Drive buzzer according to current zone
+    applyBeepProfile(currentZone);
+
+    // Telemetry
+    Serial.print("Distance(cm)="); Serial.print(dcm, 1);
+    Serial.print("  Zone=");
+    switch (currentZone) {
+      case Z_NEAR: Serial.print("NEAR"); break;
+      case Z_MID:  Serial.print("MID");  break;
+      case Z_FAR:  Serial.print("FAR");  break;
+      default:     Serial.print("NONE"); break;
+    }
+    Serial.print("  InvalidCount="); Serial.println(consecutiveInvalid);
+  }
+
+  // Loop cadence; measurement function already includes microsecond delays
+  delay(50); // small pacing; not used for beeping (which is non-blocking)
+}
